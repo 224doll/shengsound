@@ -1,0 +1,70 @@
+# 在 GitHub 的 Windows runner 上交叉编译 ARM64 版 ShengSound
+#
+# 用法：把整个 shengsound 目录推到 GitHub（公开/私有都行），Actions 会自动跑，
+# 跑完在运行详情页底部下载 artifact「ShengSound-arm64」，解压后双击 安装.bat。
+name: build-arm64
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      # windows-latest 一般自带 ARM64 交叉工具集；没有就现场装
+      - name: 确保 ARM64 工具链存在
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { throw "找不到 vswhere" }
+          $vs = & $vswhere -latest -products * -property installationPath
+          Write-Host "VS: $vs"
+          $hasArm = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\arm64\cl.exe" -ErrorAction SilentlyContinue
+          if (-not $hasArm) {
+            Write-Host "缺少 ARM64 工具集，开始安装..."
+            $installer = Join-Path $vs 'Installer\setup.exe'
+            if (-not (Test-Path $installer)) { $installer = Join-Path $vs 'Installer\vs_installer.exe' }
+            & $installer modify --installPath "$vs" `
+                --add Microsoft.VisualStudio.Component.VC.Tools.ARM64 `
+                --quiet --norestart --nocache
+            Start-Sleep -Seconds 10
+          }
+          $cl = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\arm64\cl.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $cl) { throw "ARM64 工具集仍然不可用" }
+          Write-Host "ARM64 cl.exe: $($cl.FullName)"
+
+      - name: 配置与构建
+        shell: pwsh
+        run: |
+          cmake -S . -B build-ARM64 -A ARM64 -DCMAKE_BUILD_TYPE=Release
+          if ($LASTEXITCODE -ne 0) { throw "CMake 配置失败" }
+          cmake --build build-ARM64 --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw "构建失败" }
+
+      - name: 校验产物架构 + 收集
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          foreach ($name in @('ShengSoundApo.dll', 'ShengSoundUI.exe', 'ShengSoundSelfTest.exe')) {
+            $src = Join-Path 'build-ARM64\Release' $name
+            if (-not (Test-Path $src)) { throw "缺少产物 $name" }
+            Copy-Item $src (Join-Path 'out' $name) -Force
+            $bytes = [IO.File]::ReadAllBytes((Join-Path 'out' $name))
+            $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+            $machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
+            if ($machine -ne 0xAA64) { throw "$name 不是 ARM64（machine=0x$('{0:X}' -f $machine)）" }
+            Write-Host "$name -> ARM64 OK"
+          }
+          Copy-Item 'README.md' 'out' -ErrorAction SilentlyContinue
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShengSound-arm64
+          path: out/*
+          if-no-files-found: error
