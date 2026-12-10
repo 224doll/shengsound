@@ -11,9 +11,10 @@ jobs:
           $kits = 'C:\Program Files (x86)\Windows Kits\10\Include'
           $inc = Get-ChildItem $kits -Directory | Sort-Object Name -Descending | Select-Object -First 1
           New-Item -ItemType Directory -Force -Path out | Out-Null
-          Copy-Item (Join-Path $inc.FullName 'um\audioenginebaseapo.h') out -Force
-          Copy-Item (Join-Path $inc.FullName 'um\audiomediatype.h') out -Force
-          Copy-Item (Join-Path $inc.FullName 'um\audioenginebaseapofx.h') out -Force -ErrorAction SilentlyContinue
+          $found = Get-ChildItem $inc.FullName -Recurse -Filter 'AudioAPOTypes.h' -ErrorAction SilentlyContinue
+          foreach ($f in $found) { Copy-Item $f.FullName (Join-Path out $f.Name) -Force; Write-Host "found: $($f.FullName)" }
+          $fx = Get-ChildItem $inc.FullName -Recurse -Filter 'audioenginebaseapo*.h' -ErrorAction SilentlyContinue
+          foreach ($f in $fx) { Copy-Item $f.FullName (Join-Path out $f.Name) -Force; Write-Host "found: $($f.FullName)" }
           "$($inc.Name)" | Set-Content out\sdk-version.txt
           Get-ChildItem out | Select-Object Name, Length
 
