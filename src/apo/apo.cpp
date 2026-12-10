@@ -56,7 +56,8 @@ struct StreamFormat {
 
 bool GetStreamFormat(IAudioMediaType* mt, StreamFormat* out) {
     if (!mt || !out) return false;
-    WAVEFORMATEX* wfx = mt->GetUncompressedFormat();
+    // IAudioMediaType::GetAudioFormat() 返回 const WAVEFORMATEX*
+    const WAVEFORMATEX* wfx = mt->GetAudioFormat();
     if (!wfx) return false;
 
     bool isFloat = false;
@@ -171,8 +172,11 @@ public:
         ZeroMemory(p, bytes);
 
         p->clsid = CLSID_ShengSoundApo;
-        p->Flags = static_cast<APO_FLAG>(APO_FLAG_FRAMESPERSECOND_MUST_MATCH |
+        p->Flags = static_cast<APO_FLAG>(APO_FLAG_INPLACE |
+                                         APO_FLAG_FRAMESPERSECOND_MUST_MATCH |
                                          APO_FLAG_BITSPERSAMPLE_MUST_MATCH);
+        wcscpy_s(p->szFriendlyName, L"ShengSound 均衡器");
+        wcscpy_s(p->szCopyrightInfo, L"MIT License");
         p->u32MajorVersion = 1;
         p->u32MinorVersion = 0;
         p->u32MinInputConnections = 1;
@@ -217,6 +221,14 @@ public:
         return S_OK;
     }
 
+    HRESULT STDMETHODCALLTYPE GetInputChannelCount(UINT32* pu32ChannelCount) override {
+        if (!pu32ChannelCount) return E_POINTER;
+        AcquireSRWLockShared(&stateLock_);
+        *pu32ChannelCount = static_cast<UINT32>(format_.channels);
+        ReleaseSRWLockShared(&stateLock_);
+        return S_OK;
+    }
+
     HRESULT STDMETHODCALLTYPE Initialize(UINT32 cbDataSize, BYTE* pbyData) override {
         UNREFERENCED_PARAMETER(cbDataSize);
         UNREFERENCED_PARAMETER(pbyData);
@@ -248,7 +260,7 @@ public:
         if (!ppInputConnections || !ppInputConnections[0]) return E_POINTER;
 
         StreamFormat f;
-        if (!GetStreamFormat(ppInputConnections[0]->pMediaType, &f)) {
+        if (!GetStreamFormat(ppInputConnections[0]->pFormat, &f)) {
             return APOERR_FORMAT_NOT_SUPPORTED;
         }
 
@@ -286,11 +298,14 @@ public:
         const int channels  = format_.channels;
         if (frames == 0 || channels <= 0) return;
 
-        if (in->u32BufferFlags == APO_BUFFER_SILENT) {
-            out->u32BufferFlags = APO_BUFFER_SILENT;
+        BYTE* inBuf  = reinterpret_cast<BYTE*>(in->pBuffer);
+        BYTE* outBuf = reinterpret_cast<BYTE*>(out->pBuffer);
+
+        if (in->u32BufferFlags == BUFFER_SILENT) {
+            out->u32BufferFlags = BUFFER_SILENT;
             return;
         }
-        out->u32BufferFlags = APO_BUFFER_VALID;
+        out->u32BufferFlags = BUFFER_VALID;
 
         // 配置变了？重建系数（每次交互才发生一次，开销可忽略）
         const LONG64 gen = GlobalConfig::Get().Generation();
@@ -301,9 +316,9 @@ public:
         }
 
         if (format_.isFloat) {
-            float* dst = reinterpret_cast<float*>(out->pBuffer);
-            if (in->pBuffer != out->pBuffer) {
-                memcpy(dst, in->pBuffer, static_cast<size_t>(frames) * channels * sizeof(float));
+            float* dst = reinterpret_cast<float*>(outBuf);
+            if (inBuf != outBuf) {
+                memcpy(dst, inBuf, static_cast<size_t>(frames) * channels * sizeof(float));
             }
             for (UINT32 done = 0; done < frames; done += kMaxChunkFrames) {
                 const UINT32 n = (frames - done < kMaxChunkFrames) ? (frames - done) : kMaxChunkFrames;
@@ -312,8 +327,8 @@ public:
             }
         } else {
             // 16-bit PCM：分块转 float -> 处理 -> 转回
-            const INT16* src = reinterpret_cast<const INT16*>(in->pBuffer);
-            INT16* dst = reinterpret_cast<INT16*>(out->pBuffer);
+            const INT16* src = reinterpret_cast<const INT16*>(inBuf);
+            INT16* dst = reinterpret_cast<INT16*>(outBuf);
             float tmp[kMaxChunkFrames * kMaxChannels];
             for (UINT32 done = 0; done < frames; done += kMaxChunkFrames) {
                 const UINT32 n = (frames - done < kMaxChunkFrames) ? (frames - done) : kMaxChunkFrames;
