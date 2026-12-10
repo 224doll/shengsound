@@ -90,6 +90,49 @@ function Set-RegValue([string]$path, [string]$name, $value, [string]$type) {
     New-ItemProperty -Path $path -Name $name -Value $value -PropertyType $type -Force | Out-Null
 }
 
+# Windows 11 26H2 上 MMDevices 的键 owner 是 SYSTEM，Administrators 只有
+# SetValue/ReadKey，建不了子键。这里用一次性 SYSTEM 计划任务去写，写完即删。
+function Write-ApoFxAsSystem([string]$RenderId, [string]$Mode, [string]$Clsid) {
+    $payloadSrc = Join-Path $ScriptRoot 'Write-ApoFx.ps1'
+    if (-not (Test-Path $payloadSrc)) {
+        $payloadSrc = Join-Path $ScriptRoot 'installer\Write-ApoFx.ps1'
+    }
+    if (-not (Test-Path $payloadSrc)) { throw "找不到 Write-ApoFx.ps1（应和本脚本在同一目录）" }
+
+    New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+    $payload = Join-Path $DataDir 'Write-ApoFx.ps1'
+    Copy-Item $payloadSrc $payload -Force
+
+    $logPath = Join-Path $DataDir 'write-fx.log'
+    Remove-Item $logPath -Force -ErrorAction SilentlyContinue
+
+    $ps = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    # schtasks 的 /tr 有长度限制，用 .cmd 包一层
+    $cmdFile = Join-Path $DataDir 'write-fx.cmd'
+    $cmdText = "@echo off`r`n`"$ps`" -NoProfile -ExecutionPolicy Bypass -File `"$payload`" " +
+               "-RenderId $RenderId -Mode $Mode -Clsid $Clsid -LogPath `"$logPath`"`r`n"
+    Set-Content -Path $cmdFile -Value $cmdText -Encoding ASCII
+    $taskName = 'ShengSoundWriteFx'
+
+    & schtasks.exe /delete /tn $taskName /f 2>$null | Out-Null
+    & schtasks.exe /create /tn $taskName /tr "`"$cmdFile`"" /sc once /st 00:00 /ru SYSTEM /rl HIGHEST /f | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw '创建 SYSTEM 计划任务失败（可能被组策略或安全软件拦截）' }
+    & schtasks.exe /run /tn $taskName | Out-Null
+
+    for ($i = 0; $i -lt 40; $i++) {
+        Start-Sleep -Milliseconds 500
+        if (Test-Path $logPath) { break }
+    }
+    & schtasks.exe /delete /tn $taskName /f 2>$null | Out-Null
+
+    if (-not (Test-Path $logPath)) {
+        throw 'SYSTEM 计划任务没有产生结果，请检查「任务计划程序」里 ShengSoundWriteFx 的报错'
+    }
+    $result = (Get-Content $logPath -Raw).Trim()
+    if ($result -notmatch '^OK') { throw "以 SYSTEM 身份写注册表失败：$result" }
+    Write-Ok "SYSTEM 写入成功（$result）"
+}
+
 function Get-RenderEndpoints {
     $result = @()
     if (-not (Test-Path $RenderRoot)) { return $result }
@@ -242,7 +285,6 @@ Write-Ok 'CLSID 注册完成'
 Write-Step '挂载 APO 到音频端点'
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 $fxPath = Join-Path $target.Path 'FxProperties'
-if (-not (Test-Path $fxPath)) { New-Item -Path $fxPath | Out-Null }
 
 $backupFile = Join-Path $DataDir ("backup-" + $target.Id + ".json")
 $backup = [ordered]@{ EndpointId = $target.Id; Mode = $Mode }
@@ -253,19 +295,29 @@ foreach ($pkey in @($PkeyStream, $PkeyMode, $PkeyEndpt)) {
 $backup | ConvertTo-Json | Set-Content -Path $backupFile -Encoding UTF8
 
 # 先清掉可能残留的三种挂载，避免重复处理
-foreach ($pkey in @($PkeyStream, $PkeyMode, $PkeyEndpt)) {
-    Remove-ItemProperty -Path $fxPath -Name $pkey -ErrorAction SilentlyContinue
-}
 $useKey = if ($Mode -eq 'EFX') { $PkeyEndpt } else { $PkeyStream }
-Set-RegValue $fxPath $useKey $ApoClsid 'String'
-Write-Ok "已写入 $useKey = $ApoClsid"
-
-# 4. 打开音频增强
 $propsPath = Join-Path $target.Path 'Properties'
-if (Test-Path $propsPath) {
-    Set-RegValue $propsPath $PkeyNoSysFx 0 'DWord'
-    Write-Ok '已打开该端点的音频增强（Disable_SysFx=0）'
+
+$directOk = $false
+try {
+    if (-not (Test-Path $fxPath)) { New-Item -Path $fxPath -Force | Out-Null }
+    foreach ($pkey in @($PkeyStream, $PkeyMode, $PkeyEndpt)) {
+        Remove-ItemProperty -Path $fxPath -Name $pkey -ErrorAction SilentlyContinue
+    }
+    Set-RegValue $fxPath $useKey $ApoClsid 'String'
+    if (Test-Path $propsPath) { Set-RegValue $propsPath $PkeyNoSysFx 0 'DWord' }
+    $directOk = $true
+} catch {
+    Write-Warn "直接写注册表被系统拒绝（$($_.Exception.Message)）"
+    Write-Warn '改为以 SYSTEM 身份通过一次性计划任务写入（不改动 ACL）'
 }
+
+if (-not $directOk) {
+    Write-ApoFxAsSystem -RenderId $target.Id -Mode $Mode -Clsid $ApoClsid
+}
+
+Write-Ok "已挂载 APO：$useKey = $ApoClsid"
+Write-Ok '已打开该端点的音频增强（Disable_SysFx=0）'
 
 # 5. 安装界面程序
 Write-Step '安装界面程序'
