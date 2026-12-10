@@ -107,23 +107,25 @@ function Write-ApoFxAsSystem([string]$RenderId, [string]$Mode, [string]$Clsid) {
     Remove-Item $logPath -Force -ErrorAction SilentlyContinue
 
     $ps = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    # schtasks 的 /tr 有长度限制，用 .cmd 包一层
+    # schtasks 的 /tr 有长度限制，用 .cmd 包一层（路径无空格，/tr 不用加引号）
     $cmdFile = Join-Path $DataDir 'write-fx.cmd'
     $cmdText = "@echo off`r`n`"$ps`" -NoProfile -ExecutionPolicy Bypass -File `"$payload`" " +
                "-RenderId $RenderId -Mode $Mode -Clsid $Clsid -LogPath `"$logPath`"`r`n"
     Set-Content -Path $cmdFile -Value $cmdText -Encoding ASCII
     $taskName = 'ShengSoundWriteFx'
 
-    & schtasks.exe /delete /tn $taskName /f 2>$null | Out-Null
-    & schtasks.exe /create /tn $taskName /tr "`"$cmdFile`"" /sc once /st 00:00 /ru SYSTEM /rl HIGHEST /f | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw '创建 SYSTEM 计划任务失败（可能被组策略或安全软件拦截）' }
-    & schtasks.exe /run /tn $taskName | Out-Null
+    # 注意：schtasks 在任务不存在时会往 stderr 打「找不到指定的文件」，
+    # 而 $ErrorActionPreference='Stop' 会把原生命令的 stderr 当终止错误，所以统一走 cmd /c 吞掉。
+    $null = cmd /c "schtasks /delete /tn $taskName /f >nul 2>&1"
+    $createOut = cmd /c "schtasks /create /tn $taskName /tr $cmdFile /sc once /st 23:59 /ru SYSTEM /rl HIGHEST /f 2>&1"
+    if ($LASTEXITCODE -ne 0) { throw "创建 SYSTEM 计划任务失败：$createOut" }
+    $null = cmd /c "schtasks /run /tn $taskName >nul 2>&1"
 
     for ($i = 0; $i -lt 40; $i++) {
         Start-Sleep -Milliseconds 500
         if (Test-Path $logPath) { break }
     }
-    & schtasks.exe /delete /tn $taskName /f 2>$null | Out-Null
+    $null = cmd /c "schtasks /delete /tn $taskName /f >nul 2>&1"
 
     if (-not (Test-Path $logPath)) {
         throw 'SYSTEM 计划任务没有产生结果，请检查「任务计划程序」里 ShengSoundWriteFx 的报错'
