@@ -22,7 +22,6 @@ namespace {
 
 constexpr int    kSampleRate = 48000;
 constexpr int    kChannels   = 2;
-constexpr double kPi         = 3.14159265358979323846;
 
 bool WriteWav16(const wchar_t* path, const std::vector<float>& mono) {
     HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,

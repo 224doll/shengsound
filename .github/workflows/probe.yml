@@ -1,0 +1,40 @@
+name: probe
+on: workflow_dispatch
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    steps:
+      - name: dump headers
+        shell: pwsh
+        run: |
+          function Dump([string]$file, [string]$pattern, [int]$before, [int]$after) {
+            $lines = Get-Content $file
+            $hit = $false
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+              if ($lines[$i] -match $pattern) {
+                $hit = $true
+                $s = [Math]::Max(0, $i - $before)
+                $e = [Math]::Min($lines.Count - 1, $i + $after)
+                Write-Host "==== $pattern @ line $($i+1) ===="
+                for ($j = $s; $j -le $e; $j++) { Write-Host $lines[$j] }
+                Write-Host ""
+                if ($after -lt 0) { return }
+                if (-not $global:all) { return }
+              }
+            }
+            if (-not $hit) { Write-Host "==== $pattern : NOT FOUND ====" }
+          }
+
+          $kits = 'C:\Program Files (x86)\Windows Kits\10\Include'
+          $inc = Get-ChildItem $kits -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          Write-Host "### SDK: $($inc.Name)"
+          $apo = Join-Path $inc.FullName 'um\audioenginebaseapo.h'
+          $mt  = Join-Path $inc.FullName 'um\audiomediatype.h'
+
+          Dump $apo 'typedef enum _APO_BUFFER_FLAGS' 0 14
+          Dump $apo 'typedef struct _APO_CONNECTION_DESCRIPTOR' 0 16
+          Dump $apo 'typedef struct _APO_CONNECTION_PROPERTY' 0 16
+          Dump $apo 'APO_REG_PROPERTIES' 0 26
+          Dump $apo 'interface IAudioProcessingObject :' 0 40
+          Dump $mt  'interface IAudioMediaType :' 0 26
