@@ -64,12 +64,30 @@ function Get-PropString($props, $name) {
     if (-not $props) { return $null }
     $raw = $props.PSObject.Properties[$name]
     if (-not $raw) { return $null }
-    $bytes = $raw.Value
-    if ($bytes -isnot [byte[]] -or $bytes.Length -lt 9) { return $null }
-    $vt = [BitConverter]::ToUInt16($bytes, 0)
+    $value = $raw.Value
+    if ($null -eq $value) { return $null }
+    # 新版系统里这些属性直接是 REG_SZ 字符串；旧格式是 PROPVARIANT 二进制
+    if ($value -is [string]) { if ($value) { return $value } else { return $null } }
+    if ($value -isnot [byte[]] -or $value.Length -lt 9) { return $null }
+    $vt = [BitConverter]::ToUInt16($value, 0)
     if ($vt -ne 31) { return $null }        # VT_LPWSTR
-    $text = [Text.Encoding]::Unicode.GetString($bytes, 8, $bytes.Length - 8)
+    $text = [Text.Encoding]::Unicode.GetString($value, 8, $value.Length - 8)
     return $text.TrimEnd([char]0)
+}
+
+# 安全读注册表值（StrictMode 下访问不存在的属性会抛异常）
+function Get-RegValue([string]$path, [string]$name) {
+    if (-not (Test-Path $path)) { return $null }
+    $item = Get-ItemProperty -Path $path -ErrorAction SilentlyContinue
+    if (-not $item) { return $null }
+    $prop = $item.PSObject.Properties[$name]
+    if (-not $prop) { return $null }
+    return $prop.Value
+}
+
+function Set-RegValue([string]$path, [string]$name, $value, [string]$type) {
+    if (-not (Test-Path $path)) { New-Item -Path $path | Out-Null }
+    New-ItemProperty -Path $path -Name $name -Value $value -PropertyType $type -Force | Out-Null
 }
 
 function Get-RenderEndpoints {
@@ -83,10 +101,14 @@ function Get-RenderEndpoints {
         $name = Get-PropString $props '{b3f8fa53-0004-438e-9003-51a46e139bfc},14'
         if (-not $name) { $name = Get-PropString $props '{a45c254e-df1c-4efd-8020-67d146a850e0},2' }
         if (-not $name) { $name = '(未知端点)' }
+        $device = Get-PropString $props '{b3f8fa53-0004-438e-9003-51a46e139bfc},6'
+        $state = Get-RegValue $key.PSPath 'DeviceState'
         $result += [pscustomobject]@{
-            Id   = $id
-            Name = $name
-            Path = $key.PSPath
+            Id     = $id
+            Name   = $name
+            Device = $device
+            State  = $state
+            Path   = $key.PSPath
         }
     }
     return $result
@@ -167,25 +189,32 @@ $endpoints = Get-RenderEndpoints
 if ($endpoints.Count -eq 0) { throw '没有找到任何播放端点，音频驱动装好了吗？' }
 
 if ($ListOnly) {
-    Write-Step '可用播放端点'
-    foreach ($e in $endpoints) { Write-Host ("  {0}  {1}" -f $e.Id, $e.Name) }
+    Write-Step '可用播放端点（State=1 表示当前激活）'
+    foreach ($e in $endpoints) { Write-Host ("  {0}  state={1}  {2}" -f $e.Id, $e.State, $e.Name) }
     return
 }
 
-# 选端点
+# 选端点：优先"名字匹配 + 激活"，其次"名字匹配"，再退到第一个激活端点
 $target = $null
 if ($EndpointId) {
     $target = $endpoints | Where-Object { $_.Id -eq $EndpointId } | Select-Object -First 1
     if (-not $target) { throw "找不到端点 $EndpointId" }
 } else {
-    $target = $endpoints | Where-Object { $_.Name -match '扬声器|喇叭|Speakers|QcomAudio|Sheng' } |
-              Select-Object -First 1
-    if (-not $target) {
-        Write-Warn '没能按名字匹配到扬声器端点，退回到第一个播放端点'
-        $target = $endpoints[0]
+    $byName = $endpoints | Where-Object {
+        ("$($_.Name) $($_.Device)") -match 'QcomAudio|AudioReach|Sheng|Xiaomi|扬声器|Speakers'
     }
+    # 优先匹配 QcomAudio 端点（平板内置扬声器），再退到通用扬声器
+    $target = $byName | Where-Object { "$($_.Device)" -match 'QcomAudio|AudioReach|Sheng|Xiaomi' -and $_.State -eq 1 } |
+              Select-Object -First 1
+    if (-not $target) { $target = $byName | Where-Object { $_.State -eq 1 } | Select-Object -First 1 }
+    if (-not $target) { $target = $byName | Select-Object -First 1 }
+    if (-not $target) {
+        Write-Warn '没能按名字匹配到扬声器端点，退回到第一个激活的播放端点'
+        $target = $endpoints | Where-Object { $_.State -eq 1 } | Select-Object -First 1
+    }
+    if (-not $target) { throw '没有处于激活状态的播放端点，先把音频设备启用' }
 }
-Write-Ok ("目标端点: {0} ({1})" -f $target.Name, $target.Id)
+Write-Ok ("目标端点: {0} ({1}) state={2}" -f $target.Name, $target.Id, $target.State)
 
 # 1. 安装 DLL
 Write-Step '安装 APO DLL'
@@ -218,7 +247,7 @@ if (-not (Test-Path $fxPath)) { New-Item -Path $fxPath | Out-Null }
 $backupFile = Join-Path $DataDir ("backup-" + $target.Id + ".json")
 $backup = [ordered]@{ EndpointId = $target.Id; Mode = $Mode }
 foreach ($pkey in @($PkeyStream, $PkeyMode, $PkeyEndpt)) {
-    $existing = (Get-ItemProperty -Path $fxPath -Name $pkey -ErrorAction SilentlyContinue).$pkey
+    $existing = Get-RegValue $fxPath $pkey
     $backup[$pkey] = if ($null -ne $existing) { $existing } else { $null }
 }
 $backup | ConvertTo-Json | Set-Content -Path $backupFile -Encoding UTF8
@@ -228,13 +257,13 @@ foreach ($pkey in @($PkeyStream, $PkeyMode, $PkeyEndpt)) {
     Remove-ItemProperty -Path $fxPath -Name $pkey -ErrorAction SilentlyContinue
 }
 $useKey = if ($Mode -eq 'EFX') { $PkeyEndpt } else { $PkeyStream }
-New-ItemProperty -Path $fxPath -Name $useKey -Value $ApoClsid -PropertyType String -Force | Out-Null
+Set-RegValue $fxPath $useKey $ApoClsid 'String'
 Write-Ok "已写入 $useKey = $ApoClsid"
 
 # 4. 打开音频增强
 $propsPath = Join-Path $target.Path 'Properties'
 if (Test-Path $propsPath) {
-    New-ItemProperty -Path $propsPath -Name $PkeyNoSysFx -Value 0 -PropertyType DWord -Force | Out-Null
+    Set-RegValue $propsPath $PkeyNoSysFx 0 'DWord'
     Write-Ok '已打开该端点的音频增强（Disable_SysFx=0）'
 }
 
